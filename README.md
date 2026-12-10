@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets/hero.png" alt="Persona Android — Native Kotlin and Jetpack Compose client with AGSL Lumina OLED shaders" width="100%">
+  <img src="assets/hero.png" alt="Persona Android — Native Kotlin and Jetpack Compose client with OpenGL ES 2.0 Lumina OLED shaders" width="100%">
 </p>
 
 <p align="center">
   <img alt="Kotlin + Jetpack Compose" src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-0b0d14?style=for-the-badge&logo=kotlin&logoColor=a855f7">
-  <img alt="AGSL Shaders" src="https://img.shields.io/badge/Shaders-AGSL%20RuntimeShader-0b0d14?style=for-the-badge&logoColor=38bdf8">
+  <img alt="OpenGL ES 2.0 Shaders" src="https://img.shields.io/badge/Shaders-OpenGL%20ES%202.0-0b0d14?style=for-the-badge&logoColor=38bdf8">
   <img alt="OLED True Black" src="https://img.shields.io/badge/Theme-OLED%20True%20Black-0b0d14?style=for-the-badge&logoColor=34d399">
 </p>
 
