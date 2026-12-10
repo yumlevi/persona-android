@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/hero.png" alt="Persona Android — Native Kotlin and Jetpack Compose client with OpenGL ES 2.0 Lumina OLED shaders" width="100%">
+  <img src="assets/hero.webp" alt="Persona Android — Native Kotlin and Jetpack Compose client with OpenGL ES 2.0 Lumina OLED shaders" width="100%">
 </p>
 
 <p align="center">
