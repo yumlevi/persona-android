@@ -1,0 +1,4 @@
+-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
+-keep class com.persona.android.model.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
