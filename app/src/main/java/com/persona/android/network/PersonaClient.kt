@@ -319,6 +319,7 @@ class PersonaClient(private val prefs: SecurePrefs) {
                 scope.launch {
                     _events.emit(WsEvent.Connected())
                     requestWebChatList()
+                    requestCliSessions()
                 }
             }
 
@@ -392,7 +393,7 @@ class PersonaClient(private val prefs: SecurePrefs) {
         sendJson(buildJsonObject { put("type", "webchat:list") })
 
     fun requestChatHistory(sessionId: String): Boolean {
-        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return false
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
         return sendJson(buildJsonObject {
             put("type", "chat:history-request")
             put("sessionId", valid)
@@ -400,9 +401,10 @@ class PersonaClient(private val prefs: SecurePrefs) {
     }
 
     fun renameChat(sessionId: String, title: String): Boolean {
-        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return false
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
+        val type = if (WebChatIds.isCliSession(valid)) "cli:rename" else "webchat:rename"
         return sendJson(buildJsonObject {
-            put("type", "webchat:rename")
+            put("type", type)
             put("sessionId", valid)
             put("title", title.trim())
         })
@@ -419,15 +421,109 @@ class PersonaClient(private val prefs: SecurePrefs) {
     }
 
     fun setUltraMode(sessionId: String, enabled: Boolean): Boolean {
-        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return false
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
         return sendJson(buildJsonObject {
-            put("type", "webchat:ultra")
+            put("type", if (WebChatIds.isCliSession(valid)) "session:ultra" else "webchat:ultra")
             put("sessionId", valid)
             put("enabled", enabled)
         })
     }
 
     fun toggleUltra(sessionId: String, enabled: Boolean): Boolean = setUltraMode(sessionId, enabled)
+
+    fun setEffortLevel(sessionId: String, level: String): Boolean {
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
+        return sendJson(buildJsonObject {
+            put("type", if (WebChatIds.isCliSession(valid)) "session:effort" else "webchat:effort")
+            put("sessionId", valid)
+            put("level", level)
+        })
+    }
+
+    fun setAuthProfile(sessionId: String, profile: String): Boolean {
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
+        return sendJson(buildJsonObject {
+            put("type", "auth_profile:set")
+            put("sessionId", valid)
+            put("profile", profile)
+        })
+    }
+
+    fun bookmarkChat(sessionId: String, bookmarked: Boolean): Boolean {
+        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return false
+        return sendJson(buildJsonObject {
+            put("type", "webchat:bookmark")
+            put("sessionId", valid)
+            put("bookmarked", bookmarked)
+        })
+    }
+
+    fun searchChats(query: String, reqId: String): Boolean {
+        return sendJson(buildJsonObject {
+            put("type", "webchat:search")
+            put("query", query)
+            put("reqId", reqId)
+            put("limit", 25)
+        })
+    }
+
+    fun deleteMessage(sessionId: String, messageId: Long, mode: String): Boolean {
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
+        val cleanMode = when (mode) {
+            "rewind" -> "rewind"
+            "turn" -> "turn"
+            else -> "message"
+        }
+        return sendJson(buildJsonObject {
+            put("type", if (cleanMode == "rewind") "chat:rewind" else "chat:delete-message")
+            put("sessionId", valid)
+            put("messageId", messageId)
+            put("mode", cleanMode)
+            put("cleanMemory", true)
+        })
+    }
+
+    fun cancelWakeup(sessionId: String, wakeupId: Long): Boolean {
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
+        return sendJson(buildJsonObject {
+            put("type", "wakeup:cancel")
+            put("sessionId", valid)
+            put("wakeupId", wakeupId)
+        })
+    }
+
+    fun requestCliSessions(): Boolean =
+        sendJson(buildJsonObject { put("type", "cli:sessions") })
+
+    fun observeCliSession(sessionId: String): Boolean {
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
+        if (!WebChatIds.isCliSession(valid)) return false
+        return sendJson(buildJsonObject {
+            put("type", "session:observe")
+            put("sessionId", valid)
+        })
+    }
+
+    fun unobserveCliSession(sessionId: String): Boolean {
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
+        if (!WebChatIds.isCliSession(valid)) return false
+        return sendJson(buildJsonObject {
+            put("type", "session:unobserve")
+            put("sessionId", valid)
+        })
+    }
+
+    fun approveTool(sessionId: String, toolId: String, approved: Boolean, alwaysAllow: Boolean = false): Boolean {
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
+        return sendJson(buildJsonObject {
+            put("type", "tool:approve")
+            put("sessionId", valid)
+            put("id", toolId)
+            put("allowed", approved)
+            put("always", alwaysAllow)
+            put("addRule", alwaysAllow)
+        })
+    }
 
     fun sendChatMessage(
         sessionId: String,
@@ -436,7 +532,7 @@ class PersonaClient(private val prefs: SecurePrefs) {
         speakReply: Boolean,
         attachments: List<ChatAttachment> = emptyList()
     ): Boolean {
-        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return false
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
         val images = attachments.filter { it.isImage }
         val files = attachments.filter { !it.isImage }
         return sendJson(buildJsonObject {
@@ -469,16 +565,20 @@ class PersonaClient(private val prefs: SecurePrefs) {
         })
     }
 
-    fun stopChat(sessionId: String) {
-        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return
-        sendJson(buildJsonObject {
+    fun stopGeneration(sessionId: String): Boolean {
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
+        return sendJson(buildJsonObject {
             put("type", "chat:stop")
             put("sessionId", valid)
         })
     }
 
+    fun stopChat(sessionId: String) {
+        stopGeneration(sessionId)
+    }
+
     fun clearChat(sessionId: String) {
-        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return
         sendJson(buildJsonObject {
             put("type", "chat:clear")
             put("sessionId", valid)
@@ -490,7 +590,7 @@ class PersonaClient(private val prefs: SecurePrefs) {
             put("type", "ask_user_answer")
             put("qid", qid)
             put("answer", answer)
-            WebChatIds.normalizeOrNull(sessionId)?.let { put("sessionId", it) }
+            WebChatIds.normalizeSessionOrNull(sessionId)?.let { put("sessionId", it) }
         })
     }
 
@@ -501,7 +601,7 @@ class PersonaClient(private val prefs: SecurePrefs) {
         sessionId: String,
         userName: String
     ): Boolean {
-        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return false
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
         return sendJson(buildJsonObject {
             put("type", "voice")
             put("audio", audioBase64)
@@ -627,6 +727,7 @@ class PersonaClient(private val prefs: SecurePrefs) {
                 val rawRole = m["role"]?.jsonPrimitive?.contentOrNull ?: "user"
                 val text = m["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val ts = m["ts"]?.jsonPrimitive?.contentOrNull
+                val dbMessageId = m["id"]?.jsonPrimitive?.longOrNull
 
                 if (rawRole == "notification") {
                     if (text.isNotBlank()) {
@@ -635,7 +736,8 @@ class PersonaClient(private val prefs: SecurePrefs) {
                                 id = "hist-${sid ?: "unknown"}-$idx-${ts ?: idx}",
                                 role = "system",
                                 text = "📬 $text",
-                                timestamp = ts
+                                timestamp = ts,
+                                dbMessageId = dbMessageId
                             )
                         )
                     }
@@ -651,7 +753,8 @@ class PersonaClient(private val prefs: SecurePrefs) {
                                 id = "hist-${sid ?: "unknown"}-$idx-${ts ?: idx}",
                                 role = "user",
                                 text = text,
-                                timestamp = ts
+                                timestamp = ts,
+                                dbMessageId = dbMessageId
                             )
                         )
                     }
@@ -684,7 +787,8 @@ class PersonaClient(private val prefs: SecurePrefs) {
                         id = "hist-${sid ?: "unknown"}-$idx-${ts ?: idx}",
                         role = "assistant",
                         text = text,
-                        timestamp = ts
+                        timestamp = ts,
+                        dbMessageId = dbMessageId
                     )
                 )
                 if (parsedTools.isNotEmpty()) {
@@ -732,11 +836,19 @@ class PersonaClient(private val prefs: SecurePrefs) {
                 "chat:history" -> {
                     val busy = obj["busy"]?.jsonPrimitive?.booleanOrNull ?: false
                     val messages = groupHistoryMessages(obj["messages"]?.jsonArray, sid, busy)
+                    val authProfile = obj["authProfile"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    val cliConnected = obj["cliConnected"]?.jsonPrimitive?.booleanOrNull
+                    val tasks = parseRunningTasks(obj["tasks"]?.jsonArray)
+                    val wakeups = parseWakeups(obj["wakeups"]?.jsonArray, parser)
                     listOf(
                         WsEvent.ChatHistory(
                             sessionId = sid,
                             messages = messages,
-                            busy = busy
+                            busy = busy,
+                            authProfile = authProfile,
+                            cliConnected = cliConnected,
+                            tasks = tasks,
+                            wakeups = wakeups
                         )
                     )
                 }
@@ -814,7 +926,10 @@ class PersonaClient(private val prefs: SecurePrefs) {
                         sessionId = sid,
                         text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                         spokenText = obj["spokenText"]?.jsonPrimitive?.contentOrNull,
-                        audioStreamUrl = obj["audioStreamUrl"]?.jsonPrimitive?.contentOrNull
+                        audioStreamUrl = obj["audioStreamUrl"]?.jsonPrimitive?.contentOrNull,
+                        userMessageId = obj["userMessageId"]?.jsonPrimitive?.longOrNull,
+                        assistantMessageId = obj["assistantMessageId"]?.jsonPrimitive?.longOrNull,
+                        fromPeer = obj["fromPeer"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
                 )
 
@@ -835,6 +950,119 @@ class PersonaClient(private val prefs: SecurePrefs) {
                         error = obj["error"]?.jsonPrimitive?.contentOrNull
                     )
                 )
+
+                "effort_mode" -> listOf(
+                    WsEvent.EffortMode(
+                        sessionId = sid,
+                        level = obj["level"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "auto",
+                        error = obj["error"]?.jsonPrimitive?.contentOrNull
+                    )
+                )
+
+                "auth_profile" -> listOf(
+                    WsEvent.AuthProfile(
+                        sessionId = sid,
+                        profile = obj["profile"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "personal",
+                        error = obj["error"]?.jsonPrimitive?.contentOrNull
+                    )
+                )
+
+                "session:wakeups" -> listOf(
+                    WsEvent.SessionWakeups(
+                        sessionId = sid,
+                        wakeups = parseWakeups(obj["wakeups"]?.jsonArray, parser)
+                    )
+                )
+
+                "webchat:search-results" -> {
+                    val reqId = obj["reqId"]?.jsonPrimitive?.contentOrNull
+                    val query = obj["query"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val results = obj["results"]?.jsonArray?.mapNotNull { el ->
+                        runCatching { parser.decodeFromJsonElement<ChatSearchHit>(el) }.getOrNull()
+                    }?.filter { WebChatIds.isValid(it.sessionId) } ?: emptyList()
+                    listOf(WsEvent.WebChatSearchResults(reqId = reqId, query = query, results = results))
+                }
+
+                "chat:delete-message:ack" -> {
+                    val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val deletedCount = obj["deletedCount"]?.jsonPrimitive?.intOrNull ?: 0
+                    val cleanup = obj["memoryCleanup"] as? JsonObject
+                    val episodesDeleted = cleanup?.get("episodesDeleted")?.jsonPrimitive?.intOrNull
+                        ?: obj["episodesDeleted"]?.jsonPrimitive?.intOrNull ?: 0
+                    val factsCleaned = if (cleanup != null) {
+                        (cleanup["attributesDeleted"]?.jsonPrimitive?.intOrNull ?: 0) +
+                            (cleanup["attributesReverted"]?.jsonPrimitive?.intOrNull ?: 0)
+                    } else {
+                        obj["factsCleaned"]?.jsonPrimitive?.intOrNull ?: 0
+                    }
+                    val error = obj["error"]?.jsonPrimitive?.contentOrNull
+                    listOf(
+                        WsEvent.DeleteMessageAck(
+                            ok = ok,
+                            sessionId = sid,
+                            deletedCount = deletedCount,
+                            episodesDeleted = episodesDeleted,
+                            factsCleaned = factsCleaned,
+                            error = error
+                        )
+                    )
+                }
+
+                "cli:sessions" -> {
+                    val online = parseCliSessions(obj["sessions"]?.jsonArray, defaultOnline = true)
+                    val offline = parseCliSessions(obj["offlineSessions"]?.jsonArray, defaultOnline = false)
+                    listOf(WsEvent.CliSessionsList(online = online, offline = offline))
+                }
+
+                "session:observe:ok" -> {
+                    if (sid == null) emptyList() else {
+                        val active = obj["active"]?.jsonPrimitive?.booleanOrNull ?: false
+                        val cliConnected = obj["cliConnected"]?.jsonPrimitive?.booleanOrNull ?: false
+                        val approvals = parsePendingApprovals(obj["pendingApprovals"]?.jsonArray, sid)
+                        listOf(
+                            WsEvent.SessionObserveOk(
+                                sessionId = sid,
+                                active = active,
+                                cliConnected = cliConnected,
+                                pendingApprovals = approvals
+                            )
+                        )
+                    }
+                }
+
+                "session:observe:error" -> {
+                    val error = obj["error"]?.jsonPrimitive?.contentOrNull ?: "Unable to observe CLI session"
+                    listOf(WsEvent.SessionObserveError(sessionId = sid, error = error))
+                }
+
+                "cli:status" -> {
+                    if (sid == null) emptyList() else {
+                        val connected = obj["cliConnected"]?.jsonPrimitive?.booleanOrNull ?: false
+                        listOf(WsEvent.CliStatus(sessionId = sid, cliConnected = connected))
+                    }
+                }
+
+                "tool:awaiting-approval" -> {
+                    val approvalId = obj["id"]?.jsonPrimitive?.contentOrNull
+                        ?: obj["toolId"]?.jsonPrimitive?.contentOrNull
+                    if (approvalId.isNullOrBlank()) emptyList() else {
+                        val approval = PendingToolApproval(
+                            id = approvalId,
+                            name = obj["name"]?.jsonPrimitive?.contentOrNull
+                                ?: obj["tool"]?.jsonPrimitive?.contentOrNull ?: "tool",
+                            summary = obj["summary"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                            dangerous = obj["dangerous"]?.jsonPrimitive?.booleanOrNull ?: false,
+                            sessionId = sid
+                        )
+                        listOf(WsEvent.ToolAwaitingApproval(sessionId = sid, approval = approval))
+                    }
+                }
+
+                "tool:approval-resolved", "tool:resolved" -> {
+                    val toolId = obj["id"]?.jsonPrimitive?.contentOrNull
+                        ?: obj["toolId"]?.jsonPrimitive?.contentOrNull
+                    listOf(WsEvent.ToolApprovalResolved(sessionId = sid, toolId = toolId))
+                }
 
                 "voice:transcribing" -> listOf(WsEvent.VoiceTranscribing(sid))
 
@@ -877,8 +1105,129 @@ class PersonaClient(private val prefs: SecurePrefs) {
 
                 "graph:event" -> listOf(WsEvent.GraphEvent(obj))
 
-                else -> emptyList()
+                else -> {
+                    if (type.startsWith("subagent:")) {
+                        parseSubagentEvent(type, obj, sid)?.let { listOf(it) } ?: emptyList()
+                    } else {
+                        emptyList()
+                    }
+                }
             }
+        }
+
+        private fun parseWakeups(arr: JsonArray?, parser: Json): List<PendingWakeup> {
+            if (arr == null) return emptyList()
+            return arr.mapNotNull { el ->
+                runCatching { parser.decodeFromJsonElement<PendingWakeup>(el) }.getOrNull()
+            }
+        }
+
+        private fun parseRunningTasks(arr: JsonArray?): List<SubagentWorkerState> {
+            if (arr == null) return emptyList()
+            return arr.mapNotNull { el ->
+                val t = el as? JsonObject ?: return@mapNotNull null
+                val taskId = t["taskId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                val task = t["task"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val model = t["model"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val join = t["join"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                val startedAt = t["startedAt"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis()
+                SubagentWorkerState(
+                    taskId = taskId,
+                    task = task,
+                    model = model,
+                    join = join,
+                    phase = "running",
+                    statusText = "working",
+                    startedAtMs = startedAt
+                )
+            }
+        }
+
+        private fun parseCliSessions(arr: JsonArray?, defaultOnline: Boolean): List<CliSessionSummary> {
+            if (arr == null) return emptyList()
+            return arr.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                val sessionId = o["sessionId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                if (!WebChatIds.isCliSession(sessionId)) return@mapNotNull null
+                val project = o["project"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val title = o["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: project.ifBlank { sessionId }
+                CliSessionSummary(
+                    sessionId = sessionId,
+                    title = title,
+                    project = project,
+                    branch = o["branch"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    cwd = o["cwd"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    os = o["os"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    clientKind = o["clientKind"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "code",
+                    online = o["online"]?.jsonPrimitive?.booleanOrNull ?: defaultOnline,
+                    busy = o["busy"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    authProfile = o["authProfile"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "personal",
+                    updated = o["updated"]?.jsonPrimitive?.contentOrNull
+                )
+            }
+        }
+
+        private fun parsePendingApprovals(arr: JsonArray?, sessionId: String?): List<PendingToolApproval> {
+            if (arr == null) return emptyList()
+            return arr.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                val id = o["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: o["toolId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                PendingToolApproval(
+                    id = id,
+                    name = o["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "tool",
+                    summary = o["summary"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    dangerous = o["dangerous"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    sessionId = o["sessionId"]?.jsonPrimitive?.contentOrNull ?: sessionId
+                )
+            }
+        }
+
+        private fun parseSubagentEvent(eventType: String, obj: JsonObject, sid: String?): WsEvent.SubagentEvent? {
+            val taskId = obj["taskId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+            val tool = obj["tool"]?.jsonPrimitive?.contentOrNull
+                ?: obj["toolName"]?.jsonPrimitive?.contentOrNull
+            val (inputSummary, _) = summarizeToolInput(obj["input"])
+            val detail = obj["detail"]?.jsonPrimitive?.contentOrNull
+                ?: obj["message"]?.jsonPrimitive?.contentOrNull
+                ?: inputSummary.takeIf { it.isNotBlank() }
+                ?: obj["text"]?.jsonPrimitive?.contentOrNull
+                ?: run {
+                    val bytes = obj["bytes"]?.jsonPrimitive?.longOrNull ?: obj["toolBytes"]?.jsonPrimitive?.longOrNull
+                    if (bytes != null && bytes > 0) "${(bytes / 1024L).coerceAtLeast(1L)}KB" else null
+                }
+            val durationMs = obj["durationMs"]?.jsonPrimitive?.longOrNull
+                ?: obj["elapsed"]?.jsonPrimitive?.doubleOrNull?.let { (it * 1000.0).toLong() }
+            val outcome = obj["outcome"]?.jsonPrimitive?.contentOrNull
+                ?: obj["status"]?.jsonPrimitive?.contentOrNull
+                ?: when {
+                    obj["cancelled"]?.jsonPrimitive?.booleanOrNull == true -> "cancelled"
+                    obj["timedOut"]?.jsonPrimitive?.booleanOrNull == true -> "timed_out"
+                    else -> null
+                }
+            val tokens = obj["tokens"]?.jsonPrimitive?.intOrNull
+                ?: obj["thinking"]?.jsonPrimitive?.intOrNull
+            return WsEvent.SubagentEvent(
+                sessionId = sid,
+                eventType = eventType,
+                taskId = taskId,
+                task = obj["task"]?.jsonPrimitive?.contentOrNull,
+                model = obj["model"]?.jsonPrimitive?.contentOrNull,
+                join = obj["join"]?.jsonPrimitive?.contentOrNull,
+                iteration = obj["iteration"]?.jsonPrimitive?.intOrNull,
+                maxIter = obj["maxIter"]?.jsonPrimitive?.intOrNull,
+                tool = tool,
+                detail = detail,
+                snippet = obj["snippet"]?.jsonPrimitive?.contentOrNull,
+                tokens = tokens,
+                durationMs = durationMs,
+                error = obj["error"]?.jsonPrimitive?.contentOrNull,
+                outcome = outcome
+            )
         }
 
         private fun parseAskUserPrompt(obj: JsonObject, sid: String?, parser: Json): PendingAskUser? {

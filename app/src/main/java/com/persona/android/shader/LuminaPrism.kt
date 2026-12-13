@@ -11,6 +11,7 @@ import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.util.Log
 import android.view.TextureView
+import android.view.View
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -28,9 +29,18 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.PI
 import kotlin.math.exp
 
 private const val TAG = "LuminaGL"
+
+// Every harmonic frequency multiplier on u_phase / u_wavePhase in both shaders is a multiple of 0.01,
+// so wrapping modulo 200*PI (100 full 2*PI cycles) is an exact period for every sin/cos term while
+// keeping float uniforms bounded forever (no fp32/mediump precision drift after hours of uptime).
+private const val PHASE_WRAP = 200.0 * PI
+
+// u_rot is multiplied by 0.65 inside LUMINA_ORB_FRAG, so wrapping at 2*PI / 0.65 is seam-free.
+private const val ROT_WRAP = (2.0 * PI) / 0.65
 
 /**
  * Shared 5-state optical physics matching /app/static/scripts/lumina.js STATE_META.
@@ -51,6 +61,7 @@ private fun opticalTargetFor(state: PrismState): OpticalTarget = when (state) {
 }
 
 private const val FULLSCREEN_VERT = """
+precision highp float;
 attribute vec2 a_pos;
 void main() {
   gl_Position = vec4(a_pos, 0.0, 1.0);
@@ -60,11 +71,16 @@ void main() {
 /**
  * Exact GLSL ES 1.00 port of Lumina's Vitrium Opus bottom-anchored fluted-glass prism
  * from /app/static/scripts/lumina-shaders.js (u_mobile = 1.0).
+ * Uses GL_FRAGMENT_PRECISION_HIGH guard so GPUs without fragment highp still compile cleanly.
  * Runs natively on OpenGL ES 2.0 inside a TextureView so Compose layers/drawers/sheets
  * composite seamlessly over it with zero z-order glitches on Android 8–15.
  */
 private const val LUMINA_PRISM_FRAG = """
+#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
+#else
+precision mediump float;
+#endif
 uniform vec2  u_res;
 uniform float u_phase;
 uniform float u_wavePhase;
@@ -81,6 +97,8 @@ float hash21(vec2 p) {
   return fract(p.x * p.y);
 }
 
+float sq(float x) { return x * x; }
+
 vec3 lightSculpture(vec2 uv, float ph, float wph) {
   vec2 p = uv * 2.0 - 1.0;
   float ar = u_res.x / max(1.0, u_res.y);
@@ -91,11 +109,11 @@ vec3 lightSculpture(vec2 uv, float ph, float wph) {
   vec2 anchor = vec2(drift.x * 0.85, -0.58 + drift.y * 0.36);
   vec2 c = p - anchor;
 
-  float ang = atan(c.y, c.x);
+  float ang = atan(c.y, abs(c.x) < 1e-5 ? 1e-5 : c.x);
   float r = length(c * vec2(0.76, 1.18));
 
   float warp = 0.105 * sin(ang * 2.0 + ph * 1.15) + 0.055 * cos(ang * 3.0 - ph * 0.82);
-  float ring = smoothstep(0.35, 0.018, abs(r - (0.50 + warp)));
+  float ring = 1.0 - smoothstep(0.018, 0.35, abs(r - (0.50 + warp)));
 
   float ca = cos(ph * 0.28), sa = sin(ph * 0.28);
   vec2 rc = vec2(c.x * ca - c.y * sa, c.x * sa + c.y * ca);
@@ -105,7 +123,7 @@ vec3 lightSculpture(vec2 uv, float ph, float wph) {
   float activeEnergy = u_w1.y + u_w1.z + u_w1.w + u_wLearn * 0.7;
   float streamWave = 0.5 + 0.5 * sin(uv.x * 7.5 - wph * 2.1 + p.y * 2.2);
   float beamCoord = c.y * 1.35 + 0.10 * sin(uv.x * 4.2 - ph * 0.9);
-  float beam = exp(-pow(beamCoord * 2.0, 2.0)) * (0.30 + 0.70 * streamWave);
+  float beam = exp(-sq(beamCoord * 2.0)) * (0.30 + 0.70 * streamWave);
   form += beam * (0.16 + 0.36 * activeEnergy);
 
   vec3 cCobalt  = vec3(0.03, 0.26, 1.00);
@@ -153,7 +171,7 @@ vec3 lightSculpture(vec2 uv, float ph, float wph) {
     palGen   * u_w1.w +
     palLearn * u_wLearn;
 
-  float edgeBar = exp(-pow((uv.y - 0.03) * 16.0, 2.0)) * (0.45 + 0.55 * sin(uv.x * 3.6 - wph * 0.9));
+  float edgeBar = exp(-sq((uv.y - 0.03) * 16.0)) * (0.45 + 0.55 * sin(uv.x * 3.6 - wph * 0.9));
   pal += mix(cVermil, cCyan, 0.5 + 0.5 * sin(uv.x * 2.6 - ph * 0.8)) * edgeBar * 0.55;
 
   vec3 outCol = pal * (form * 1.32 * u_intensity + edgeBar * 0.24);
@@ -163,11 +181,11 @@ vec3 lightSculpture(vec2 uv, float ph, float wph) {
 void main() {
   vec2 uv = gl_FragCoord.xy / max(u_res, vec2(1.0));
 
-  float botFade = smoothstep(0.68, 0.14, uv.y);
-  float sideSoft = 0.78 + 0.22 * smoothstep(0.0, 0.14, uv.x) * smoothstep(1.0, 0.86, uv.x);
+  float botFade = 1.0 - smoothstep(0.16, 0.68, uv.y);
+  float sideSoft = 0.78 + 0.22 * smoothstep(0.0, 0.14, uv.x) * (1.0 - smoothstep(0.86, 1.0, uv.x));
   float glassEnvelope = botFade * sideSoft;
 
-  float ribPx = max(18.0, u_res.x / 20.0);
+  float ribPx = clamp(u_res.x / 22.0, 18.0, 64.0);
   float cellU = fract(gl_FragCoord.x / ribPx);
   float u = cellU * 2.0 - 1.0;
 
@@ -183,20 +201,21 @@ void main() {
   vec3 sB = lightSculpture(vec2(uv.x - dx * 0.62, uv.y + dy * 0.88), u_phase, u_wavePhase);
   vec3 col = vec3(sR.r, sG.g, sB.b);
 
-  float seam = smoothstep(0.0, 0.095, cellU) * smoothstep(1.0, 0.905, cellU);
+  float seam = smoothstep(0.0, 0.095, cellU) * (1.0 - smoothstep(0.905, 1.0, cellU));
   col *= (0.08 + 0.92 * seam);
   col *= (0.70 + 0.30 * nz);
 
-  float spec = exp(-pow((cellU - 0.83) * 19.0, 2.0)) * (0.08 + 0.28 * length(col));
-  float darkGroove = exp(-pow((cellU - 0.03) * 34.0, 2.0));
+  float spec = exp(-sq((cellU - 0.83) * 19.0)) * (0.08 + 0.28 * length(col));
+  float darkGroove = exp(-sq((cellU - 0.03) * 34.0));
   col += vec3(0.92, 0.96, 1.0) * spec;
   col *= (1.0 - 0.78 * darkGroove);
 
-  float emptyGlassRim = exp(-pow((cellU - 0.84) * 24.0, 2.0)) * 0.038 * botFade;
+  float emptyGlassRim = exp(-sq((cellU - 0.84) * 24.0)) * 0.038 * botFade;
   col += vec3(0.75, 0.86, 1.0) * emptyGlassRim;
 
   float luma = max(col.r, max(col.g, col.b));
-  float grain = (hash21(gl_FragCoord.xy + floor(u_phase * 24.0)) - 0.5) * 0.045 * smoothstep(0.02, 0.28, luma);
+  float grainSeed = mod(floor(u_phase * 24.0), 4096.0);
+  float grain = (hash21(gl_FragCoord.xy + grainSeed) - 0.5) * 0.045 * smoothstep(0.02, 0.28, luma);
   col = max(col + grain, 0.0);
 
   col *= glassEnvelope * u_opacity;
@@ -212,7 +231,11 @@ void main() {
  * with pitch-black hollow core, pinch flares, and organic undulating meniscus).
  */
 private const val LUMINA_ORB_FRAG = """
+#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
+#else
+precision mediump float;
+#endif
 
 uniform vec2  u_res;
 uniform float u_phase;
@@ -529,20 +552,32 @@ private class ShaderTextureView(
 
     private var renderThread: GlRenderThread? = null
     @Volatile private var pausedByLifecycle = false
+    @Volatile private var viewVisible = true
+    @Volatile private var windowVisible = true
 
     init {
         isOpaque = !transparentClear
         surfaceTextureListener = this
     }
 
+    private fun computeEffectivePaused(): Boolean =
+        pausedByLifecycle || !viewVisible || !windowVisible
+
     fun setLifecyclePaused(paused: Boolean) {
         pausedByLifecycle = paused
-        renderThread?.setPaused(paused || visibility != VISIBLE)
+        renderThread?.setPaused(computeEffectivePaused())
     }
 
-    override fun onVisibilityChanged(changedView: android.view.View, visibility: Int) {
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        renderThread?.setPaused(pausedByLifecycle || visibility != VISIBLE)
+        viewVisible = visibility == VISIBLE
+        renderThread?.setPaused(computeEffectivePaused())
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        windowVisible = visibility == VISIBLE
+        renderThread?.setPaused(computeEffectivePaused())
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
@@ -562,7 +597,7 @@ private class ShaderTextureView(
                 p
             }
         )
-        thread.setPaused(pausedByLifecycle || visibility != VISIBLE)
+        thread.setPaused(computeEffectivePaused())
         renderThread = thread
         thread.start()
     }
@@ -614,6 +649,25 @@ private class GlRenderThread(
     @Volatile private var height = initialHeight.coerceAtLeast(1)
     @Volatile private var sizeDirty = true
 
+    private data class EglResources(
+        val display: EGLDisplay,
+        val context: EGLContext,
+        val eglSurface: EGLSurface,
+        val program: Int,
+        val aPos: Int,
+        val uRes: Int,
+        val uPhase: Int,
+        val uWavePhase: Int,
+        val uIntensity: Int,
+        val uDispersion: Int,
+        val uW1: Int,
+        val uWLearn: Int,
+        val uOpacity: Int,
+        val uBg: Int,
+        val uPulse: Int,
+        val uRot: Int
+    )
+
     fun updateSize(w: Int, h: Int) {
         val nw = w.coerceAtLeast(1)
         val nh = h.coerceAtLeast(1)
@@ -642,31 +696,93 @@ private class GlRenderThread(
         interrupt()
     }
 
+    private fun initEgl(): EglResources? {
+        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (display == EGL14.EGL_NO_DISPLAY) return null
+        val version = IntArray(2)
+        if (!EGL14.eglInitialize(display, version, 0, version, 1)) return null
+
+        val config = chooseRgba8888Config(display, requireAlpha = transparentClear) ?: return null
+        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+        val context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+        if (context == EGL14.EGL_NO_CONTEXT) return null
+
+        val surfAttribs = intArrayOf(EGL14.EGL_NONE)
+        val eglSurface = EGL14.eglCreateWindowSurface(display, config, surface, surfAttribs, 0)
+        if (eglSurface == EGL14.EGL_NO_SURFACE) {
+            EGL14.eglDestroyContext(display, context)
+            return null
+        }
+
+        if (!EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) {
+            EGL14.eglDestroySurface(display, eglSurface)
+            EGL14.eglDestroyContext(display, context)
+            return null
+        }
+        EGL14.eglSwapInterval(display, 1)
+
+        val program = linkProgram(FULLSCREEN_VERT, fragmentSource)
+        if (program == 0) {
+            EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            EGL14.eglDestroySurface(display, eglSurface)
+            EGL14.eglDestroyContext(display, context)
+            return null
+        }
+
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glColorMask(true, true, true, true)
+        sizeDirty = true
+
+        return EglResources(
+            display = display,
+            context = context,
+            eglSurface = eglSurface,
+            program = program,
+            aPos = GLES20.glGetAttribLocation(program, "a_pos"),
+            uRes = GLES20.glGetUniformLocation(program, "u_res"),
+            uPhase = GLES20.glGetUniformLocation(program, "u_phase"),
+            uWavePhase = GLES20.glGetUniformLocation(program, "u_wavePhase"),
+            uIntensity = GLES20.glGetUniformLocation(program, "u_intensity"),
+            uDispersion = GLES20.glGetUniformLocation(program, "u_dispersion"),
+            uW1 = GLES20.glGetUniformLocation(program, "u_w1"),
+            uWLearn = GLES20.glGetUniformLocation(program, "u_wLearn"),
+            uOpacity = GLES20.glGetUniformLocation(program, "u_opacity"),
+            uBg = GLES20.glGetUniformLocation(program, "u_bg"),
+            uPulse = GLES20.glGetUniformLocation(program, "u_pulse"),
+            uRot = GLES20.glGetUniformLocation(program, "u_rot")
+        )
+    }
+
+    private fun destroyEgl(res: EglResources?) {
+        if (res == null) return
+        if (res.program != 0) {
+            runCatching { GLES20.glDeleteProgram(res.program) }
+        }
+        if (res.display != EGL14.EGL_NO_DISPLAY) {
+            runCatching {
+                EGL14.eglMakeCurrent(
+                    res.display,
+                    EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_CONTEXT
+                )
+            }
+            if (res.eglSurface != EGL14.EGL_NO_SURFACE) {
+                runCatching { EGL14.eglDestroySurface(res.display, res.eglSurface) }
+            }
+            if (res.context != EGL14.EGL_NO_CONTEXT) {
+                runCatching { EGL14.eglDestroyContext(res.display, res.context) }
+            }
+            // Never call eglTerminate(display): EGL_DEFAULT_DISPLAY is process-wide and shared
+            // with other TextureViews (Backdrop + Orb) and HWUI/Compose.
+        }
+    }
+
     override fun run() {
-        var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
-        var context: EGLContext = EGL14.EGL_NO_CONTEXT
-        var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
-        var program = 0
+        var egl: EglResources? = null
 
         try {
-            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (display == EGL14.EGL_NO_DISPLAY) return
-            val version = IntArray(2)
-            if (!EGL14.eglInitialize(display, version, 0, version, 1)) return
-
-            val config = chooseRgba8888Config(display, requireAlpha = transparentClear) ?: return
-
-            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-            context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-            if (context == EGL14.EGL_NO_CONTEXT) return
-
-            val surfAttribs = intArrayOf(EGL14.EGL_NONE)
-            eglSurface = EGL14.eglCreateWindowSurface(display, config, surface, surfAttribs, 0)
-            if (eglSurface == EGL14.EGL_NO_SURFACE) return
-
-            if (!EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) return
-            EGL14.eglSwapInterval(display, 1)
-
             val verts = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, 1f)
             val quadBuffer: FloatBuffer = ByteBuffer.allocateDirect(verts.size * 4)
                 .order(ByteOrder.nativeOrder())
@@ -674,30 +790,12 @@ private class GlRenderThread(
                 .put(verts)
             quadBuffer.position(0)
 
-            program = linkProgram(FULLSCREEN_VERT, fragmentSource)
-            if (program == 0) return
-
-            val aPos = GLES20.glGetAttribLocation(program, "a_pos")
-            val uRes = GLES20.glGetUniformLocation(program, "u_res")
-            val uPhase = GLES20.glGetUniformLocation(program, "u_phase")
-            val uWavePhase = GLES20.glGetUniformLocation(program, "u_wavePhase")
-            val uIntensity = GLES20.glGetUniformLocation(program, "u_intensity")
-            val uDispersion = GLES20.glGetUniformLocation(program, "u_dispersion")
-            val uW1 = GLES20.glGetUniformLocation(program, "u_w1")
-            val uWLearn = GLES20.glGetUniformLocation(program, "u_wLearn")
-            val uOpacity = GLES20.glGetUniformLocation(program, "u_opacity")
-            val uBg = GLES20.glGetUniformLocation(program, "u_bg")
-            val uPulse = GLES20.glGetUniformLocation(program, "u_pulse")
-            val uRot = GLES20.glGetUniformLocation(program, "u_rot")
-
-            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-            GLES20.glDisable(GLES20.GL_BLEND)
-            GLES20.glColorMask(true, true, true, true)
+            egl = initEgl() ?: return
 
             var lastNanos = System.nanoTime()
-            var phase = 1.4f
-            var wavePhase = 0f
-            var rot = 0f
+            var phase = 1.4
+            var wavePhase = 0.0
+            var rot = 0.0
             var pulse = 0f
             var wIdle = 1f
             var wThink = 0f
@@ -709,26 +807,53 @@ private class GlRenderThread(
             var curIntensity = 1.12f
             var curDispersion = 1.05f
             var curOpacity = opacityProvider()
+            var consecutiveRecoveries = 0
 
             while (running.get()) {
                 var resumedFromPause = false
-                synchronized(pauseLock) {
-                    while (paused && running.get()) {
-                        resumedFromPause = true
-                        try {
-                            pauseLock.wait()
-                        } catch (_: InterruptedException) {
-                            break
+                if (paused) {
+                    // Detach EGL context while backgrounded so SurfaceFlinger/HWUI stays unobstructed
+                    egl?.let { cur ->
+                        runCatching {
+                            EGL14.eglMakeCurrent(
+                                cur.display,
+                                EGL14.EGL_NO_SURFACE,
+                                EGL14.EGL_NO_SURFACE,
+                                EGL14.EGL_NO_CONTEXT
+                            )
+                        }
+                    }
+                    synchronized(pauseLock) {
+                        while (paused && running.get()) {
+                            resumedFromPause = true
+                            try {
+                                pauseLock.wait()
+                            } catch (_: InterruptedException) {
+                                break
+                            }
                         }
                     }
                 }
                 if (!running.get()) break
-                if (resumedFromPause) {
+
+                var cur = egl
+                if (cur == null || resumedFromPause) {
                     lastNanos = System.nanoTime()
-                    if (EGL14.eglGetCurrentContext() != context) {
-                        if (!EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) {
-                            break
+                    sizeDirty = true
+                    if (cur != null) {
+                        val reattached = EGL14.eglGetCurrentContext() == cur.context ||
+                            EGL14.eglMakeCurrent(cur.display, cur.eglSurface, cur.eglSurface, cur.context)
+                        if (!reattached) {
+                            Log.w(TAG, "EGL context lost during pause; recreating")
+                            destroyEgl(cur)
+                            egl = initEgl()
+                            cur = egl
+                            if (cur == null) break
                         }
+                    } else {
+                        egl = initEgl()
+                        cur = egl
+                        if (cur == null) break
                     }
                 }
 
@@ -752,13 +877,16 @@ private class GlRenderThread(
                 curDispersion += (meta.dispersion - curDispersion) * k
                 curOpacity += (opacityProvider() - curOpacity) * k
 
-                phase += dt * curSpeed
-                wavePhase += dt * curWave
-                rot += dt * (0.14f + 0.55f * (wThink + wTool + wStream))
+                // Seam-free bounded phase accumulation (prevents mediump/fp32 drift over long uptime)
+                phase = (phase + dt.toDouble() * curSpeed.toDouble()) % PHASE_WRAP
+                wavePhase = (wavePhase + dt.toDouble() * curWave.toDouble()) % PHASE_WRAP
+                val rotRate = 0.03 * wIdle + 0.14 * wThink + 0.18 * wTool + 0.26 * wStream + 0.09 * wLearn
+                rot = (rot + dt.toDouble() * rotRate) % ROT_WRAP
 
                 val reqPulse = pulseConsumer()
                 if (reqPulse > 0f) pulse = maxOf(pulse, reqPulse)
-                pulse = (pulse - dt * 1.45f).coerceAtLeast(0f)
+                pulse *= exp((-dt * 3.2).toDouble()).toFloat()
+                if (pulse < 0.001f) pulse = 0f
 
                 val w = width
                 val h = height
@@ -780,44 +908,57 @@ private class GlRenderThread(
                 }
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-                GLES20.glUseProgram(program)
-                if (uRes >= 0) GLES20.glUniform2f(uRes, w.toFloat(), h.toFloat())
-                if (uPhase >= 0) GLES20.glUniform1f(uPhase, phase)
-                if (uWavePhase >= 0) GLES20.glUniform1f(uWavePhase, wavePhase)
-                if (uIntensity >= 0) GLES20.glUniform1f(uIntensity, curIntensity)
-                if (uDispersion >= 0) GLES20.glUniform1f(uDispersion, curDispersion)
-                if (uW1 >= 0) GLES20.glUniform4f(uW1, wIdle, wThink, wTool, wStream)
-                if (uWLearn >= 0) GLES20.glUniform1f(uWLearn, wLearn)
-                if (uOpacity >= 0) GLES20.glUniform1f(uOpacity, curOpacity)
-                if (uBg >= 0) {
+                GLES20.glUseProgram(cur.program)
+                if (cur.uRes >= 0) GLES20.glUniform2f(cur.uRes, w.toFloat(), h.toFloat())
+                if (cur.uPhase >= 0) GLES20.glUniform1f(cur.uPhase, phase.toFloat())
+                if (cur.uWavePhase >= 0) GLES20.glUniform1f(cur.uWavePhase, wavePhase.toFloat())
+                if (cur.uIntensity >= 0) GLES20.glUniform1f(cur.uIntensity, curIntensity)
+                if (cur.uDispersion >= 0) GLES20.glUniform1f(cur.uDispersion, curDispersion)
+                if (cur.uW1 >= 0) GLES20.glUniform4f(cur.uW1, wIdle, wThink, wTool, wStream)
+                if (cur.uWLearn >= 0) GLES20.glUniform1f(cur.uWLearn, wLearn)
+                if (cur.uOpacity >= 0) GLES20.glUniform1f(cur.uOpacity, curOpacity)
+                if (cur.uBg >= 0) {
                     val c = bgColorProvider()
                     GLES20.glUniform3f(
-                        uBg,
+                        cur.uBg,
                         AndroidColor.red(c) / 255f,
                         AndroidColor.green(c) / 255f,
                         AndroidColor.blue(c) / 255f
                     )
                 }
-                if (uPulse >= 0) GLES20.glUniform1f(uPulse, pulse)
-                if (uRot >= 0) GLES20.glUniform1f(uRot, rot)
+                if (cur.uPulse >= 0) GLES20.glUniform1f(cur.uPulse, pulse)
+                if (cur.uRot >= 0) GLES20.glUniform1f(cur.uRot, rot.toFloat())
 
-                if (aPos >= 0) {
+                if (cur.aPos >= 0) {
                     quadBuffer.position(0)
-                    GLES20.glEnableVertexAttribArray(aPos)
-                    GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, quadBuffer)
+                    GLES20.glEnableVertexAttribArray(cur.aPos)
+                    GLES20.glVertexAttribPointer(cur.aPos, 2, GLES20.GL_FLOAT, false, 0, quadBuffer)
                     GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 6)
-                    GLES20.glDisableVertexAttribArray(aPos)
+                    GLES20.glDisableVertexAttribArray(cur.aPos)
                 }
 
-                if (!EGL14.eglSwapBuffers(display, eglSurface)) {
+                if (!EGL14.eglSwapBuffers(cur.display, cur.eglSurface)) {
                     val err = EGL14.eglGetError()
-                    if (err == EGL14.EGL_CONTEXT_LOST || err == EGL14.EGL_BAD_SURFACE) {
-                        Log.w(TAG, "EGL swap failed (0x${err.toString(16)}); stopping render loop")
+                    if (err == EGL14.EGL_CONTEXT_LOST) {
+                        consecutiveRecoveries++
+                        if (consecutiveRecoveries > 3) {
+                            Log.w(TAG, "EGL context lost repeatedly; stopping render loop")
+                            break
+                        }
+                        Log.w(TAG, "EGL context lost; attempting recovery #$consecutiveRecoveries")
+                        destroyEgl(cur)
+                        egl = null
+                        try { sleep(100L) } catch (_: InterruptedException) { break }
+                        continue
+                    }
+                    if (err == EGL14.EGL_BAD_SURFACE || err == EGL14.EGL_BAD_NATIVE_WINDOW) {
+                        Log.w(TAG, "EGL surface invalid (0x${err.toString(16)}); stopping render loop")
                         break
                     }
                     try { sleep(16L) } catch (_: InterruptedException) { break }
                     continue
                 }
+                consecutiveRecoveries = 0
 
                 // Cap to ~60fps cleanly when swap interval doesn't block
                 val elapsedMs = (System.nanoTime() - frameStart) / 1_000_000L
@@ -829,16 +970,7 @@ private class GlRenderThread(
         } catch (t: Throwable) {
             Log.w(TAG, "GL render thread terminated: ${t.message}")
         } finally {
-            if (program != 0) {
-                try { GLES20.glDeleteProgram(program) } catch (_: Throwable) {}
-            }
-            if (display != EGL14.EGL_NO_DISPLAY) {
-                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, eglSurface)
-                if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
-                // Never call eglTerminate(display): EGL_DEFAULT_DISPLAY is process-wide and shared
-                // with other TextureViews (Backdrop + Orb) and HWUI/Compose.
-            }
+            destroyEgl(egl)
         }
     }
 
@@ -890,6 +1022,7 @@ private class GlRenderThread(
 
     private fun compileShader(type: Int, src: String): Int {
         val sh = GLES20.glCreateShader(type)
+        if (sh == 0) return 0
         GLES20.glShaderSource(sh, src)
         GLES20.glCompileShader(sh)
         val ok = IntArray(1)
@@ -905,8 +1038,17 @@ private class GlRenderThread(
     private fun linkProgram(vSrc: String, fSrc: String): Int {
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, vSrc)
         val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fSrc)
-        if (vs == 0 || fs == 0) return 0
+        if (vs == 0 || fs == 0) {
+            if (vs != 0) GLES20.glDeleteShader(vs)
+            if (fs != 0) GLES20.glDeleteShader(fs)
+            return 0
+        }
         val prog = GLES20.glCreateProgram()
+        if (prog == 0) {
+            GLES20.glDeleteShader(vs)
+            GLES20.glDeleteShader(fs)
+            return 0
+        }
         GLES20.glAttachShader(prog, vs)
         GLES20.glAttachShader(prog, fs)
         GLES20.glLinkProgram(prog)
@@ -941,7 +1083,7 @@ private fun BindShaderViewToLifecycle(viewProvider: () -> ShaderTextureView?) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            viewProvider()?.stopRenderThread(waitForExit = false)
+            viewProvider()?.setLifecyclePaused(true)
         }
     }
 }
@@ -988,6 +1130,10 @@ fun LuminaPrismBackdrop(
             view.targetState.set(prismState)
             view.targetOpacity = opacity
             view.clearBgColor = bgArgb
+        },
+        onRelease = { view ->
+            view.stopRenderThread(waitForExit = true)
+            if (viewRef === view) viewRef = null
         }
     )
 }
@@ -1024,6 +1170,10 @@ fun ChromaticMeniscusOrb(
         },
         update = { view ->
             view.targetState.set(prismState)
+        },
+        onRelease = { view ->
+            view.stopRenderThread(waitForExit = true)
+            if (viewRef === view) viewRef = null
         }
     )
 }

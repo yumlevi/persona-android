@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.persona.android.AppUiState
+import com.persona.android.BuildConfig
 import com.persona.android.model.ConnectionState
 import com.persona.android.shader.ChromaticMeniscusOrb
 import com.persona.android.ui.theme.LocalLumina
@@ -44,7 +45,10 @@ fun VoiceScreen(
     onStopAudio: () -> Unit
 ) {
     val lu = LocalLumina.current
-    val lastReply = state.messages.lastOrNull { it.role == "assistant" }?.text.orEmpty()
+    val rawReply = state.messages.lastOrNull { it.role == "assistant" }?.text.orEmpty()
+    val lastReply = remember(rawReply, state.isStreaming) {
+        com.persona.android.ui.components.MessageParser.stripSpokenTags(rawReply, isStreaming = state.isStreaming)
+    }
     var orbPulse by remember { mutableIntStateOf(0) }
 
     val pulseTransition = rememberInfiniteTransition(label = "voicePulse")
@@ -96,11 +100,21 @@ fun VoiceScreen(
                 modifier = Modifier.weight(1f),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                val activeThreadTitle = remember(state.activeSessionId, state.webChats, state.activeCliSummary, state.isViewingCliSession) {
+                    if (state.isViewingCliSession) {
+                        state.activeCliSummary?.title?.takeIf { it.isNotBlank() }
+                            ?: state.activeCliSummary?.project?.takeIf { it.isNotBlank() }
+                    } else {
+                        state.webChats.firstOrNull { it.sessionId == state.activeSessionId }?.title?.takeIf { it.isNotBlank() }
+                    }
+                }
                 Text(
-                    text = state.agentDisplayName,
+                    text = activeThreadTitle ?: state.agentDisplayName,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Medium,
-                    color = Color.White
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = state.voiceStatus ?: if (state.isRecording) "Listening — tap orb to send" else "Tap the orb to talk",
@@ -328,6 +342,56 @@ fun SettingsScreen(
                     fontSize = 12.5.sp,
                     color = lu.soft
                 )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val isWork = state.activeAuthProfile.equals("work", ignoreCase = true)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (isWork) lu.accentWarm.copy(alpha = 0.16f) else Color(0x14FFFFFF),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isWork) lu.accentWarm.copy(alpha = 0.45f) else lu.border
+                        )
+                    ) {
+                        Text(
+                            text = if (isWork) "Profile: Work" else "Profile: Personal",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = if (isWork) lu.accentWarm else lu.soft,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0x14FFFFFF),
+                        border = BorderStroke(1.dp, lu.border)
+                    ) {
+                        Text(
+                            text = "Effort: ${state.activeEffortLevel.replaceFirstChar { it.uppercase() }}",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = lu.soft,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    if (state.cliOnlineSessions.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = lu.success.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, lu.success.copy(alpha = 0.35f))
+                        ) {
+                            Text(
+                                text = "${state.cliOnlineSessions.size} live",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = lu.success,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
                 if (!state.connectionDetail.isNullOrBlank()) {
                     Text(
                         text = state.connectionDetail,
@@ -396,5 +460,18 @@ fun SettingsScreen(
                 Text("Sign out", fontWeight = FontWeight.SemiBold)
             }
         }
+
+        Spacer(Modifier.height(4.dp))
+
+        Text(
+            text = "Persona Android v${BuildConfig.VERSION_NAME}",
+            fontSize = 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+            color = lu.muted,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp)
+        )
     }
 }

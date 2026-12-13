@@ -5,6 +5,8 @@ import android.net.Uri
 import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import coil.Coil
+import coil.ImageLoader
 import com.persona.android.model.*
 import com.persona.android.network.PersonaClient
 import com.persona.android.network.SecurePrefs
@@ -40,12 +42,23 @@ data class AppUiState(
     val speakReplies: Boolean = false,
     val prismState: PrismState = PrismState.IDLE,
 
-    // Chat threads (always valid `web:chat:<id>`)
+    // Chat threads (`web:chat:<id>` or observed `cli:<user>@...`)
     val activeSessionId: String = WebChatIds.generate(),
     val webChats: List<WebChatSummary> = emptyList(),
     val unreadSessionIds: Set<String> = emptySet(),
     val busySessionIds: Set<String> = emptySet(),
     val ultraSessionIds: Set<String> = emptySet(),
+    val effortBySession: Map<String, String> = emptyMap(),
+    val authProfileBySession: Map<String, String> = emptyMap(),
+    val wakeupsBySession: Map<String, List<PendingWakeup>> = emptyMap(),
+    val subagentsBySession: Map<String, List<SubagentWorkerState>> = emptyMap(),
+    val searchQuery: String = "",
+    val searchResults: List<ChatSearchHit> = emptyList(),
+    val isSearching: Boolean = false,
+    val cliOnlineSessions: List<CliSessionSummary> = emptyList(),
+    val cliOfflineSessions: List<CliSessionSummary> = emptyList(),
+    val cliConnected: Boolean = false,
+    val pendingToolApprovals: List<PendingToolApproval> = emptyList(),
     val messages: List<ChatMessage> = emptyList(),
     val isStreaming: Boolean = false,
     val activeToolName: String? = null,
@@ -61,6 +74,27 @@ data class AppUiState(
 ) {
     val activeUltraMode: Boolean
         get() = activeSessionId in ultraSessionIds
+
+    val isActiveUltra: Boolean
+        get() = activeSessionId in ultraSessionIds
+
+    val activeEffortLevel: String
+        get() = effortBySession[activeSessionId] ?: "auto"
+
+    val activeAuthProfile: String
+        get() = authProfileBySession[activeSessionId] ?: "personal"
+
+    val activeWakeups: List<PendingWakeup>
+        get() = wakeupsBySession[activeSessionId].orEmpty()
+
+    val activeSubagents: List<SubagentWorkerState>
+        get() = subagentsBySession[activeSessionId].orEmpty()
+
+    val isViewingCliSession: Boolean
+        get() = WebChatIds.isCliSession(activeSessionId)
+
+    val activeCliSummary: CliSessionSummary?
+        get() = (cliOnlineSessions + cliOfflineSessions).firstOrNull { it.sessionId == activeSessionId }
 }
 
 class PersonaViewModel(application: Application) : AndroidViewModel(application) {
@@ -71,6 +105,9 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
 
     private var learnResetJob: Job? = null
     private var listRefreshJob: Job? = null
+    private var searchJob: Job? = null
+    private var searchReqCounter = 0
+    private var latestSearchReqId: String? = null
     private var initialListLoaded = false
 
     // Dedup guard for local sends echoed back or retried within 2 seconds.
@@ -97,6 +134,14 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
     val state: StateFlow<AppUiState> = _state.asStateFlow()
 
     init {
+        // Share PersonaClient's cookie-authenticated OkHttpClient with Coil so
+        // inline /files/... (rewritten from /workspace/...) images load with session auth.
+        Coil.setImageLoader(
+            ImageLoader.Builder(application)
+                .okHttpClient(client.httpClient)
+                .crossfade(true)
+                .build()
+        )
         observeSocketEvents()
         bootstrapSession()
     }
@@ -156,6 +201,7 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
     fun logout() {
         viewModelScope.launch {
             voice.stopPlayback()
+            searchJob?.cancel()
             client.logout()
             initialListLoaded = false
             backgroundAskUsers.clear()
@@ -171,6 +217,17 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                     unreadSessionIds = emptySet(),
                     busySessionIds = emptySet(),
                     ultraSessionIds = emptySet(),
+                    effortBySession = emptyMap(),
+                    authProfileBySession = emptyMap(),
+                    wakeupsBySession = emptyMap(),
+                    subagentsBySession = emptyMap(),
+                    searchQuery = "",
+                    searchResults = emptyList(),
+                    isSearching = false,
+                    cliOnlineSessions = emptyList(),
+                    cliOfflineSessions = emptyList(),
+                    cliConnected = false,
+                    pendingToolApprovals = emptyList(),
                     isStreaming = false,
                     activeToolName = null,
                     pendingAskUser = null,
@@ -189,7 +246,11 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
             client.ensureConnected()
         } else {
             client.requestWebChatList()
-            if (!st.isStreaming && st.webChats.any { it.sessionId == st.activeSessionId }) {
+            client.requestCliSessions()
+            if (WebChatIds.isCliSession(st.activeSessionId)) {
+                client.observeCliSession(st.activeSessionId)
+                if (!st.isStreaming) client.requestChatHistory(st.activeSessionId)
+            } else if (!st.isStreaming && st.webChats.any { it.sessionId == st.activeSessionId }) {
                 client.requestChatHistory(st.activeSessionId)
             }
         }
@@ -252,11 +313,21 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openSession(sessionId: String) {
-        val valid = WebChatIds.normalizeOrNull(sessionId) ?: WebChatIds.generate()
-        prefs.lastSessionId = valid
-        val isKnownOnServer = _state.value.webChats.any { it.sessionId == valid }
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: WebChatIds.generate()
+        val prevSid = _state.value.activeSessionId
+        val isCli = WebChatIds.isCliSession(valid)
+        if (prevSid != valid && WebChatIds.isCliSession(prevSid)) {
+            client.unobserveCliSession(prevSid)
+        }
+        if (!isCli) {
+            prefs.lastSessionId = valid
+        }
+        val isKnownOnServer = if (isCli) true else _state.value.webChats.any { it.sessionId == valid }
         val isBusy = valid in _state.value.busySessionIds
         val pendingAsk = backgroundAskUsers.remove(valid)
+        val cliSummary = if (isCli) {
+            (_state.value.cliOnlineSessions + _state.value.cliOfflineSessions).firstOrNull { it.sessionId == valid }
+        } else null
         _state.update {
             it.copy(
                 activeSessionId = valid,
@@ -265,29 +336,42 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                 isStreaming = isBusy,
                 activeToolName = null,
                 pendingAskUser = pendingAsk,
+                cliConnected = if (isCli) (cliSummary?.online ?: false) else false,
+                pendingToolApprovals = emptyList(),
                 prismState = if (isBusy) PrismState.THINKING else PrismState.IDLE
             )
         }
-        if (isKnownOnServer) {
+        if (isCli) {
+            client.observeCliSession(valid)
+            client.requestChatHistory(valid)
+        } else if (isKnownOnServer) {
             client.requestChatHistory(valid)
         }
     }
 
     fun createNewChat() {
         val st = _state.value
-        val alreadyFreshEmpty = st.messages.isEmpty() && st.webChats.none { it.sessionId == st.activeSessionId }
+        val alreadyFreshEmpty = !WebChatIds.isCliSession(st.activeSessionId) &&
+            st.messages.isEmpty() &&
+            st.webChats.none { it.sessionId == st.activeSessionId }
         if (alreadyFreshEmpty) return
         val sessionId = WebChatIds.generate()
         openSession(sessionId)
     }
 
     fun renameChat(sessionId: String, title: String) {
-        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return
         val clean = title.trim()
         if (clean.isEmpty()) return
         _state.update { st ->
             st.copy(
                 webChats = st.webChats.map { c ->
+                    if (c.sessionId == valid) c.copy(title = clean) else c
+                },
+                cliOnlineSessions = st.cliOnlineSessions.map { c ->
+                    if (c.sessionId == valid) c.copy(title = clean) else c
+                },
+                cliOfflineSessions = st.cliOfflineSessions.map { c ->
                     if (c.sessionId == valid) c.copy(title = clean) else c
                 }
             )
@@ -295,10 +379,125 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
         client.renameChat(valid, clean)
     }
 
-    fun toggleUltraMode(sessionId: String = _state.value.activeSessionId) {
-        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return
+    fun toggleUltraMode() {
+        toggleUltraMode(_state.value.activeSessionId)
+    }
+
+    fun toggleUltraMode(sessionId: String) {
+        val valid = WebChatIds.normalizeSessionOrNull(sessionId) ?: return
         val next = valid !in _state.value.ultraSessionIds
         client.setUltraMode(valid, next)
+    }
+
+    fun setEffortLevel(level: String) {
+        val sid = WebChatIds.normalizeSessionOrNull(_state.value.activeSessionId) ?: return
+        val normalized = level.trim().lowercase().ifEmpty { "auto" }
+        _state.update { it.copy(effortBySession = it.effortBySession + (sid to normalized)) }
+        client.setEffortLevel(sid, normalized)
+    }
+
+    fun toggleAuthProfile() {
+        val st = _state.value
+        val sid = WebChatIds.normalizeSessionOrNull(st.activeSessionId) ?: return
+        val next = if (st.activeAuthProfile == "work") "personal" else "work"
+        _state.update { it.copy(authProfileBySession = it.authProfileBySession + (sid to next)) }
+        client.setAuthProfile(sid, next)
+    }
+
+    fun toggleBookmark(sessionId: String) {
+        val valid = WebChatIds.normalizeOrNull(sessionId) ?: return
+        val current = _state.value.webChats.firstOrNull { it.sessionId == valid }?.bookmarked ?: false
+        val next = !current
+        _state.update { st ->
+            st.copy(
+                webChats = st.webChats.map { c ->
+                    if (c.sessionId == valid) c.copy(bookmarked = next) else c
+                },
+                searchResults = st.searchResults.map { h ->
+                    if (h.sessionId == valid) h.copy(bookmarked = next) else h
+                }
+            )
+        }
+        client.bookmarkChat(valid, next)
+    }
+
+    fun updateSearchQuery(query: String) {
+        searchJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.length < 2) {
+            latestSearchReqId = null
+            _state.update {
+                it.copy(
+                    searchQuery = query,
+                    searchResults = emptyList(),
+                    isSearching = false
+                )
+            }
+            return
+        }
+        val reqId = "sr-${++searchReqCounter}"
+        latestSearchReqId = reqId
+        _state.update { it.copy(searchQuery = query, isSearching = true) }
+        searchJob = viewModelScope.launch {
+            delay(250L)
+            val sent = client.searchChats(trimmed, reqId)
+            if (!sent) {
+                _state.update { it.copy(isSearching = false) }
+            }
+        }
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        latestSearchReqId = null
+        _state.update {
+            it.copy(
+                searchQuery = "",
+                searchResults = emptyList(),
+                isSearching = false
+            )
+        }
+    }
+
+    fun deleteMessage(messageId: Long, rewind: Boolean) {
+        val st = _state.value
+        val sid = WebChatIds.normalizeSessionOrNull(st.activeSessionId) ?: return
+        val targetMsg = st.messages.firstOrNull { it.dbMessageId == messageId }
+        val mode = when {
+            rewind -> "rewind"
+            targetMsg?.role == "user" -> "turn"
+            else -> "message"
+        }
+        val sent = client.deleteMessage(sid, messageId, mode)
+        if (!sent) {
+            _state.update { it.copy(bannerMessage = "Not connected — unable to delete message") }
+        }
+    }
+
+    fun cancelWakeup(wakeupId: Long) {
+        val sid = WebChatIds.normalizeSessionOrNull(_state.value.activeSessionId) ?: return
+        _state.update { st ->
+            val current = st.wakeupsBySession[sid].orEmpty().filterNot { it.id == wakeupId }
+            st.copy(
+                wakeupsBySession = if (current.isEmpty()) st.wakeupsBySession - sid else st.wakeupsBySession + (sid to current),
+                webChats = st.webChats.map { c ->
+                    if (c.sessionId == sid) c.copy(wakeups = current, waiting = current.isNotEmpty()) else c
+                }
+            )
+        }
+        client.cancelWakeup(sid, wakeupId)
+    }
+
+    fun refreshCliSessions() {
+        client.requestCliSessions()
+    }
+
+    fun approveTool(toolId: String, approved: Boolean, alwaysAllow: Boolean = false) {
+        val sid = WebChatIds.normalizeSessionOrNull(_state.value.activeSessionId) ?: return
+        client.approveTool(sid, toolId, approved, alwaysAllow)
+        _state.update { st ->
+            st.copy(pendingToolApprovals = st.pendingToolApprovals.filterNot { it.id == toolId })
+        }
     }
 
     fun deleteChat(sessionId: String) {
@@ -310,7 +509,11 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 unreadSessionIds = it.unreadSessionIds - valid,
                 busySessionIds = it.busySessionIds - valid,
-                ultraSessionIds = it.ultraSessionIds - valid
+                ultraSessionIds = it.ultraSessionIds - valid,
+                effortBySession = it.effortBySession - valid,
+                authProfileBySession = it.authProfileBySession - valid,
+                wakeupsBySession = it.wakeupsBySession - valid,
+                subagentsBySession = it.subagentsBySession - valid
             )
         }
         if (_state.value.activeSessionId == valid) {
@@ -321,6 +524,12 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
 
     fun sendCurrentDraft() {
         val st = _state.value
+        if (st.isViewingCliSession && !st.cliConnected) {
+            _state.update {
+                it.copy(bannerMessage = "This Persona Code / Desktop session is offline. Reconnect it to keep chatting.")
+            }
+            return
+        }
         val content = st.composerDraft.trim()
         val attachments = st.pendingAttachments
         if (content.isBlank() && attachments.isEmpty()) return
@@ -331,7 +540,13 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
 
     fun sendTextMessage(content: String, attachments: List<ChatAttachment> = emptyList()) {
         val st = _state.value
-        val sid = WebChatIds.normalizeOrNull(st.activeSessionId) ?: WebChatIds.generate()
+        if (st.isViewingCliSession && !st.cliConnected) {
+            _state.update {
+                it.copy(bannerMessage = "This Persona Code / Desktop session is offline. Reconnect it to keep chatting.")
+            }
+            return
+        }
+        val sid = WebChatIds.normalizeSessionOrNull(st.activeSessionId) ?: WebChatIds.generate()
         lastLocalUserText = content
         lastLocalUserSessionId = sid
         lastLocalUserTimestampMs = System.currentTimeMillis()
@@ -369,7 +584,7 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             client.connectWebSocket()
-        } else {
+        } else if (!WebChatIds.isCliSession(sid)) {
             scheduleListRefresh(500L)
         }
     }
@@ -441,6 +656,11 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         } else {
+            val st = _state.value
+            if (st.isViewingCliSession && !st.cliConnected) {
+                _state.update { it.copy(bannerMessage = "This Persona Code / Desktop session is offline.") }
+                return
+            }
             voice.stopPlayback()
             voice.startRecording()
                 .onSuccess {
@@ -492,10 +712,14 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                                 agentDisplayName = event.agentDisplayName ?: it.agentDisplayName
                             )
                         }
-                        // On reconnect (after initial list was already loaded), refresh active chat history
-                        // only if it exists on the server; otherwise wait for `webchat:list` to decide.
+                        client.requestWebChatList()
+                        client.requestCliSessions()
+                        // On reconnect, re-observe CLI session or refresh active chat history.
                         val st = _state.value
-                        if (initialListLoaded && st.webChats.any { it.sessionId == st.activeSessionId }) {
+                        if (WebChatIds.isCliSession(st.activeSessionId)) {
+                            client.observeCliSession(st.activeSessionId)
+                            client.requestChatHistory(st.activeSessionId)
+                        } else if (initialListLoaded && st.webChats.any { it.sessionId == st.activeSessionId }) {
                             client.requestChatHistory(st.activeSessionId)
                         }
                     }
@@ -535,15 +759,37 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
 
                         _state.update { st ->
                             val mergedBusy = buildSet {
+                                // Preserve busy CLI sessions
+                                st.busySessionIds.filterTo(this) { WebChatIds.isCliSession(it) }
                                 addAll(serverBusy)
                                 if (st.isStreaming && st.activeSessionId != deleted) {
                                     add(st.activeSessionId)
                                 }
                             }
+                            val mergedUltra = buildSet {
+                                st.ultraSessionIds.filterTo(this) { WebChatIds.isCliSession(it) }
+                                addAll(serverUltra)
+                            }
+                            val nextProfiles = st.authProfileBySession.toMutableMap()
+                            val nextWakeups = st.wakeupsBySession.toMutableMap()
+                            chats.forEach { c ->
+                                nextProfiles[c.sessionId] = c.authProfile
+                                if (c.wakeups.isNotEmpty()) {
+                                    nextWakeups[c.sessionId] = c.wakeups
+                                } else if (!c.waiting) {
+                                    nextWakeups.remove(c.sessionId)
+                                }
+                            }
+                            if (deleted != null) {
+                                nextProfiles.remove(deleted)
+                                nextWakeups.remove(deleted)
+                            }
                             st.copy(
                                 webChats = chats,
                                 busySessionIds = mergedBusy,
-                                ultraSessionIds = serverUltra,
+                                ultraSessionIds = mergedUltra,
+                                authProfileBySession = nextProfiles,
+                                wakeupsBySession = nextWakeups,
                                 unreadSessionIds = if (deleted != null) st.unreadSessionIds - deleted else st.unreadSessionIds,
                                 bannerMessage = event.error ?: st.bannerMessage
                             )
@@ -553,7 +799,7 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                         if (deleted != null && deleted == cur.activeSessionId) {
                             val nextSession = chats.firstOrNull()?.sessionId ?: WebChatIds.generate()
                             openSession(nextSession)
-                        } else if (wasInitial) {
+                        } else if (wasInitial && !WebChatIds.isCliSession(cur.activeSessionId)) {
                             val activeExists = chats.any { it.sessionId == cur.activeSessionId }
                             if (activeExists) {
                                 client.requestChatHistory(cur.activeSessionId)
@@ -567,17 +813,36 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                     }
 
                     is WsEvent.ChatHistory -> {
-                        val sid = WebChatIds.normalizeOrNull(event.sessionId) ?: return@collect
+                        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId) ?: return@collect
                         _state.update { st ->
                             val nextBusy = if (event.busy) st.busySessionIds + sid else st.busySessionIds - sid
+                            val nextProfiles = if (!event.authProfile.isNullOrBlank()) {
+                                st.authProfileBySession + (sid to event.authProfile)
+                            } else st.authProfileBySession
+                            val nextWakeups = if (event.wakeups.isNotEmpty()) {
+                                st.wakeupsBySession + (sid to event.wakeups)
+                            } else {
+                                st.wakeupsBySession - sid
+                            }
+                            val nextSubagents = if (event.tasks.isNotEmpty()) {
+                                st.subagentsBySession + (sid to event.tasks)
+                            } else {
+                                st.subagentsBySession - sid
+                            }
+
                             if (sid != st.activeSessionId) {
-                                return@update st.copy(busySessionIds = nextBusy)
+                                return@update st.copy(
+                                    busySessionIds = nextBusy,
+                                    authProfileBySession = nextProfiles,
+                                    wakeupsBySession = nextWakeups,
+                                    subagentsBySession = nextSubagents
+                                )
                             }
-                            // Preserve an active in-flight streaming assistant bubble so reconnect / history sync
-                            // doesn't wipe live tokens mid-turn.
-                            val liveStreamingTail = st.messages.lastOrNull()?.takeIf {
-                                it.role == "assistant" && it.isStreaming
-                            }
+                            // Preserve an active in-flight streaming assistant bubble only when the server
+                            // reports the session is still busy; when busy == false, never keep stuck streaming state.
+                            val liveStreamingTail = if (event.busy) {
+                                st.messages.lastOrNull()?.takeIf { it.role == "assistant" && it.isStreaming }
+                            } else null
                             val reconciled = if (event.busy && liveStreamingTail != null) {
                                 event.messages + liveStreamingTail
                             } else {
@@ -587,8 +852,13 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                             st.copy(
                                 messages = reconciled,
                                 busySessionIds = nextBusy,
+                                authProfileBySession = nextProfiles,
+                                wakeupsBySession = nextWakeups,
+                                subagentsBySession = nextSubagents,
+                                cliConnected = event.cliConnected ?: st.cliConnected,
                                 unreadSessionIds = st.unreadSessionIds - sid,
                                 isStreaming = streaming,
+                                activeToolName = if (streaming) st.activeToolName else null,
                                 prismState = when {
                                     liveStreamingTail != null && liveStreamingTail.text.isNotEmpty() -> PrismState.STREAMING
                                     streaming -> PrismState.THINKING
@@ -599,7 +869,7 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                     }
 
                     is WsEvent.ChatUserMessage -> {
-                        val sid = WebChatIds.normalizeOrNull(event.sessionId) ?: return@collect
+                        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId) ?: return@collect
                         if (sid == _state.value.activeSessionId) {
                             val now = System.currentTimeMillis()
                             val isRecentLocalDup = lastLocalUserSessionId == sid &&
@@ -622,7 +892,7 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                                     )
                                 }
                             }
-                            scheduleListRefresh(500L)
+                            if (!WebChatIds.isCliSession(sid)) scheduleListRefresh(500L)
                         } else {
                             _state.update {
                                 it.copy(
@@ -630,7 +900,7 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                                     busySessionIds = it.busySessionIds + sid
                                 )
                             }
-                            scheduleListRefresh(350L)
+                            if (!WebChatIds.isCliSession(sid)) scheduleListRefresh(350L)
                         }
                     }
 
@@ -740,12 +1010,14 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                                     unreadSessionIds = it.unreadSessionIds + sid
                                 )
                             }
-                            scheduleListRefresh(350L)
+                            if (!WebChatIds.isCliSession(sid)) scheduleListRefresh(350L)
                         } else {
                             finalizeStreamingMessage(
                                 finalText = event.text,
                                 spokenText = event.spokenText,
-                                audioStreamUrl = event.audioStreamUrl
+                                audioStreamUrl = event.audioStreamUrl,
+                                userMessageId = event.userMessageId,
+                                assistantMessageId = event.assistantMessageId
                             )
                             _state.update {
                                 it.copy(
@@ -755,10 +1027,10 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                                 )
                             }
                             triggerLearningCooldown()
-                            if (!event.audioStreamUrl.isNullOrBlank() && _state.value.speakReplies) {
+                            if (!event.fromPeer && !event.audioStreamUrl.isNullOrBlank() && _state.value.speakReplies) {
                                 voice.playStreamUrl(client.resolveAbsoluteUrl(event.audioStreamUrl))
                             }
-                            scheduleListRefresh(400L)
+                            if (!WebChatIds.isCliSession(sid)) scheduleListRefresh(400L)
                         }
                     }
 
@@ -804,7 +1076,7 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                     }
 
                     is WsEvent.UltraMode -> {
-                        val sid = WebChatIds.normalizeOrNull(event.sessionId)
+                        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId)
                         _state.update { st ->
                             val nextUltra = when {
                                 sid == null -> st.ultraSessionIds
@@ -824,8 +1096,237 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
 
+                    is WsEvent.EffortMode -> {
+                        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId)
+                        _state.update { st ->
+                            val nextEffort = if (sid != null) {
+                                st.effortBySession + (sid to event.level)
+                            } else st.effortBySession
+                            st.copy(
+                                effortBySession = nextEffort,
+                                bannerMessage = event.error ?: st.bannerMessage
+                            )
+                        }
+                    }
+
+                    is WsEvent.AuthProfile -> {
+                        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId)
+                        _state.update { st ->
+                            val nextProfiles = if (sid != null) {
+                                st.authProfileBySession + (sid to event.profile)
+                            } else st.authProfileBySession
+                            val nextChats = if (sid != null) {
+                                st.webChats.map { c ->
+                                    if (c.sessionId == sid) c.copy(authProfile = event.profile) else c
+                                }
+                            } else st.webChats
+                            val nextOnline = if (sid != null) {
+                                st.cliOnlineSessions.map { c ->
+                                    if (c.sessionId == sid) c.copy(authProfile = event.profile) else c
+                                }
+                            } else st.cliOnlineSessions
+                            val nextOffline = if (sid != null) {
+                                st.cliOfflineSessions.map { c ->
+                                    if (c.sessionId == sid) c.copy(authProfile = event.profile) else c
+                                }
+                            } else st.cliOfflineSessions
+                            st.copy(
+                                authProfileBySession = nextProfiles,
+                                webChats = nextChats,
+                                cliOnlineSessions = nextOnline,
+                                cliOfflineSessions = nextOffline,
+                                bannerMessage = event.error ?: st.bannerMessage
+                            )
+                        }
+                    }
+
+                    is WsEvent.SessionWakeups -> {
+                        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId) ?: _state.value.activeSessionId
+                        _state.update { st ->
+                            val nextWakeups = if (event.wakeups.isEmpty()) {
+                                st.wakeupsBySession - sid
+                            } else {
+                                st.wakeupsBySession + (sid to event.wakeups)
+                            }
+                            val nextChats = st.webChats.map { c ->
+                                if (c.sessionId == sid) c.copy(
+                                    wakeups = event.wakeups,
+                                    waiting = event.wakeups.isNotEmpty()
+                                ) else c
+                            }
+                            st.copy(
+                                wakeupsBySession = nextWakeups,
+                                webChats = nextChats
+                            )
+                        }
+                    }
+
+                    is WsEvent.WebChatSearchResults -> {
+                        if (event.reqId == null || event.reqId == latestSearchReqId) {
+                            _state.update { st ->
+                                st.copy(
+                                    searchResults = event.results,
+                                    isSearching = false
+                                )
+                            }
+                        }
+                    }
+
+                    is WsEvent.DeleteMessageAck -> {
+                        val msg = if (!event.ok) {
+                            event.error ?: "Unable to delete message"
+                        } else {
+                            val base = "Removed ${event.deletedCount} message${if (event.deletedCount == 1) "" else "s"}"
+                            val cleanedParts = buildList {
+                                if (event.episodesDeleted > 0) {
+                                    add("${event.episodesDeleted} episode${if (event.episodesDeleted == 1) "" else "s"}")
+                                }
+                                if (event.factsCleaned > 0) {
+                                    add("${event.factsCleaned} fact${if (event.factsCleaned == 1) "" else "s"}")
+                                }
+                            }
+                            if (cleanedParts.isEmpty()) base
+                            else "$base · cleaned ${cleanedParts.joinToString(" (")}${if (cleanedParts.size > 1) ")" else ""}"
+                        }
+                        _state.update { it.copy(bannerMessage = msg) }
+                    }
+
+                    is WsEvent.SubagentEvent -> {
+                        handleSubagentEvent(event)
+                    }
+
+                    is WsEvent.CliSessionsList -> {
+                        _state.update { st ->
+                            val activeCliOnline = event.online.firstOrNull { it.sessionId == st.activeSessionId }
+                            val activeCliOffline = event.offline.firstOrNull { it.sessionId == st.activeSessionId }
+                            val nextBusy = buildSet {
+                                st.busySessionIds.filterTo(this) { !WebChatIds.isCliSession(it) }
+                                event.online.filter { it.busy }.forEach { add(it.sessionId) }
+                            }
+                            val nextProfiles = st.authProfileBySession.toMutableMap()
+                            (event.online + event.offline).forEach { s ->
+                                nextProfiles[s.sessionId] = s.authProfile
+                            }
+                            val nextCliConnected = when {
+                                !WebChatIds.isCliSession(st.activeSessionId) -> false
+                                activeCliOnline != null -> true
+                                activeCliOffline != null -> false
+                                else -> st.cliConnected
+                            }
+                            st.copy(
+                                cliOnlineSessions = event.online,
+                                cliOfflineSessions = event.offline,
+                                busySessionIds = nextBusy,
+                                authProfileBySession = nextProfiles,
+                                cliConnected = nextCliConnected
+                            )
+                        }
+                    }
+
+                    is WsEvent.SessionObserveOk -> {
+                        _state.update { st ->
+                            val nextBusy = if (event.active) st.busySessionIds + event.sessionId else st.busySessionIds - event.sessionId
+                            if (event.sessionId != st.activeSessionId) {
+                                st.copy(busySessionIds = nextBusy)
+                            } else {
+                                st.copy(
+                                    busySessionIds = nextBusy,
+                                    cliConnected = event.cliConnected,
+                                    pendingToolApprovals = event.pendingApprovals,
+                                    isStreaming = event.active || st.isStreaming
+                                )
+                            }
+                        }
+                    }
+
+                    is WsEvent.SessionObserveError -> {
+                        _state.update { st ->
+                            val isActive = event.sessionId == null || event.sessionId == st.activeSessionId
+                            st.copy(
+                                cliConnected = if (isActive && st.isViewingCliSession) false else st.cliConnected,
+                                bannerMessage = event.error
+                            )
+                        }
+                    }
+
+                    is WsEvent.CliStatus -> {
+                        _state.update { st ->
+                            val existing = (st.cliOnlineSessions + st.cliOfflineSessions)
+                                .firstOrNull { it.sessionId == event.sessionId }
+                            val updatedOnline = if (event.cliConnected) {
+                                if (st.cliOnlineSessions.any { it.sessionId == event.sessionId }) {
+                                    st.cliOnlineSessions.map {
+                                        if (it.sessionId == event.sessionId) it.copy(online = true) else it
+                                    }
+                                } else if (existing != null) {
+                                    listOf(existing.copy(online = true)) + st.cliOnlineSessions
+                                } else {
+                                    st.cliOnlineSessions
+                                }
+                            } else {
+                                st.cliOnlineSessions.filterNot { it.sessionId == event.sessionId }
+                            }
+                            val updatedOffline = if (!event.cliConnected) {
+                                if (st.cliOfflineSessions.any { it.sessionId == event.sessionId }) {
+                                    st.cliOfflineSessions.map {
+                                        if (it.sessionId == event.sessionId) it.copy(online = false, busy = false) else it
+                                    }
+                                } else if (existing != null) {
+                                    listOf(existing.copy(online = false, busy = false)) + st.cliOfflineSessions
+                                } else {
+                                    st.cliOfflineSessions
+                                }
+                            } else {
+                                st.cliOfflineSessions.filterNot { it.sessionId == event.sessionId }
+                            }
+                            val isActive = event.sessionId == st.activeSessionId
+                            val nextBusy = if (event.cliConnected) st.busySessionIds else st.busySessionIds - event.sessionId
+                            st.copy(
+                                cliOnlineSessions = updatedOnline,
+                                cliOfflineSessions = updatedOffline,
+                                busySessionIds = nextBusy,
+                                cliConnected = if (isActive) event.cliConnected else st.cliConnected,
+                                isStreaming = if (isActive && !event.cliConnected) false else st.isStreaming,
+                                prismState = if (isActive && !event.cliConnected) PrismState.IDLE else st.prismState,
+                                pendingToolApprovals = if (isActive && !event.cliConnected) emptyList() else st.pendingToolApprovals,
+                                bannerMessage = if (isActive && !event.cliConnected) {
+                                    "This Persona Code / Desktop session went offline."
+                                } else st.bannerMessage
+                            )
+                        }
+                        client.requestCliSessions()
+                    }
+
+                    is WsEvent.ToolAwaitingApproval -> {
+                        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId ?: event.approval.sessionId)
+                        _state.update { st ->
+                            if (sid != null && sid != st.activeSessionId) {
+                                st.copy(unreadSessionIds = st.unreadSessionIds + sid)
+                            } else {
+                                val filtered = st.pendingToolApprovals.filterNot { it.id == event.approval.id }
+                                st.copy(pendingToolApprovals = filtered + event.approval)
+                            }
+                        }
+                    }
+
+                    is WsEvent.ToolApprovalResolved -> {
+                        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId)
+                        _state.update { st ->
+                            if (sid != null && sid != st.activeSessionId) {
+                                st
+                            } else {
+                                val next = if (event.toolId.isNullOrBlank()) {
+                                    emptyList()
+                                } else {
+                                    st.pendingToolApprovals.filterNot { it.id == event.toolId }
+                                }
+                                st.copy(pendingToolApprovals = next)
+                            }
+                        }
+                    }
+
                     is WsEvent.AskUserPrompt -> {
-                        val sid = WebChatIds.normalizeOrNull(event.prompt.sessionId) ?: return@collect
+                        val sid = WebChatIds.normalizeSessionOrNull(event.prompt.sessionId) ?: return@collect
                         if (sid != _state.value.activeSessionId) {
                             backgroundAskUsers[sid] = event.prompt
                             _state.update { it.copy(unreadSessionIds = it.unreadSessionIds + sid) }
@@ -835,7 +1336,7 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                     }
 
                     is WsEvent.AskUserAck -> {
-                        val sid = WebChatIds.normalizeOrNull(event.sessionId) ?: return@collect
+                        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId) ?: return@collect
                         if (sid != _state.value.activeSessionId) {
                             backgroundAskUsers.remove(sid)
                         } else {
@@ -850,7 +1351,7 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                     }
 
                     is WsEvent.AskUserResolved -> {
-                        val sid = WebChatIds.normalizeOrNull(event.sessionId) ?: return@collect
+                        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId) ?: return@collect
                         if (sid != _state.value.activeSessionId) {
                             backgroundAskUsers.remove(sid)
                         } else {
@@ -1022,11 +1523,181 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun resolveSessionId(sessionId: String?): String? = WebChatIds.normalizeOrNull(sessionId)
+    private fun resolveSessionId(sessionId: String?): String? = WebChatIds.normalizeSessionOrNull(sessionId)
 
     private fun matchesActive(sessionId: String?): Boolean {
-        val normalized = WebChatIds.normalizeOrNull(sessionId) ?: return false
+        val normalized = WebChatIds.normalizeSessionOrNull(sessionId) ?: return false
         return normalized == _state.value.activeSessionId
+    }
+
+    private fun handleSubagentEvent(event: WsEvent.SubagentEvent) {
+        val sid = WebChatIds.normalizeSessionOrNull(event.sessionId) ?: _state.value.activeSessionId
+        val now = System.currentTimeMillis()
+        val isTerminal = event.eventType == "subagent:done" ||
+            event.eventType == "subagent:error" ||
+            event.eventType == "subagent:result"
+
+        _state.update { st ->
+            val current = st.subagentsBySession[sid].orEmpty().toMutableList()
+            val idx = current.indexOfFirst { it.taskId == event.taskId }
+
+            fun appendLog(logs: List<String>, line: String?): List<String> {
+                val clean = line?.trim().orEmpty()
+                if (clean.isEmpty()) return logs
+                return (logs + clean).takeLast(12)
+            }
+
+            if (event.eventType == "subagent:result") {
+                if (idx >= 0) {
+                    current.removeAt(idx)
+                }
+            } else if (event.eventType == "subagent:start") {
+                val worker = SubagentWorkerState(
+                    taskId = event.taskId,
+                    task = event.task?.trim().orEmpty().ifEmpty { "Worker ${event.taskId}" },
+                    model = event.model.orEmpty(),
+                    join = event.join,
+                    phase = "running",
+                    statusText = "starting",
+                    startedAtMs = now,
+                    finishedAtMs = null,
+                    recentLogs = emptyList()
+                )
+                if (idx >= 0) current[idx] = worker else current.add(worker)
+            } else {
+                val existing = if (idx >= 0) {
+                    current[idx]
+                } else if (!isTerminal) {
+                    val created = SubagentWorkerState(
+                        taskId = event.taskId,
+                        task = event.task?.trim().orEmpty().ifEmpty { "Worker ${event.taskId}" },
+                        model = event.model.orEmpty(),
+                        join = event.join,
+                        phase = "running",
+                        statusText = "working",
+                        startedAtMs = now
+                    )
+                    current.add(created)
+                    created
+                } else {
+                    null
+                }
+
+                if (existing != null) {
+                    val pos = current.indexOfFirst { it.taskId == event.taskId }
+                    val updated = when (event.eventType) {
+                        "subagent:iter" -> {
+                            val step = if (event.iteration != null && event.maxIter != null) {
+                                "step ${event.iteration}/${event.maxIter}"
+                            } else if (event.iteration != null) {
+                                "step ${event.iteration}"
+                            } else "thinking"
+                            existing.copy(phase = "thinking", statusText = step)
+                        }
+                        "subagent:iter_done" -> {
+                            val dur = event.durationMs?.let {
+                                if (it >= 1000L) String.format("%.1fs", it / 1000.0) else "${it}ms"
+                            }
+                            val logLine = listOfNotNull(
+                                event.iteration?.let { "step $it" },
+                                dur,
+                                event.detail
+                            ).joinToString(" · ")
+                            existing.copy(recentLogs = appendLog(existing.recentLogs, logLine))
+                        }
+                        "subagent:thinking_start" -> existing.copy(
+                            phase = "thinking",
+                            statusText = "thinking",
+                            recentLogs = appendLog(existing.recentLogs, "reasoning…")
+                        )
+                        "subagent:thinking" -> {
+                            val tok = event.tokens?.let { "$it tok" } ?: "thinking"
+                            val logLine = listOfNotNull(tok, event.snippet).joinToString(" — ")
+                            existing.copy(
+                                phase = "thinking",
+                                statusText = "thinking · $tok",
+                                recentLogs = appendLog(existing.recentLogs, logLine)
+                            )
+                        }
+                        "subagent:tool", "subagent:tool_start", "subagent:tool_call", "subagent:tool_progress" -> {
+                            val tName = event.tool?.takeIf { it.isNotBlank() } ?: "tool"
+                            val status = if (event.eventType == "subagent:tool_progress" && !event.detail.isNullOrBlank()) {
+                                "writing $tName · ${event.detail}"
+                            } else tName
+                            val logLine = listOfNotNull(tName, event.detail).joinToString(": ")
+                            existing.copy(
+                                phase = "tool",
+                                statusText = status,
+                                recentLogs = appendLog(existing.recentLogs, logLine)
+                            )
+                        }
+                        "subagent:tool_done" -> {
+                            val tName = event.tool?.takeIf { it.isNotBlank() } ?: "tool"
+                            val logLine = listOfNotNull("$tName done", event.detail).joinToString(" · ")
+                            existing.copy(
+                                phase = "running",
+                                statusText = "working",
+                                recentLogs = appendLog(existing.recentLogs, logLine)
+                            )
+                        }
+                        "subagent:heartbeat" -> {
+                            val status = when {
+                                !event.tool.isNullOrBlank() && !event.detail.isNullOrBlank() -> "writing ${event.tool} · ${event.detail}"
+                                !event.tool.isNullOrBlank() -> event.tool
+                                event.tokens != null && event.tokens > 0 -> "thinking · ${event.tokens} tok"
+                                else -> "working"
+                            }
+                            existing.copy(
+                                phase = if (!event.tool.isNullOrBlank()) "tool" else "thinking",
+                                statusText = status
+                            )
+                        }
+                        "subagent:warn", "subagent:info", "subagent:text" -> existing.copy(
+                            recentLogs = appendLog(existing.recentLogs, event.detail ?: event.snippet)
+                        )
+                        "subagent:finishing" -> existing.copy(
+                            phase = "done",
+                            statusText = "finishing",
+                            recentLogs = appendLog(existing.recentLogs, "finishing summary…")
+                        )
+                        "subagent:done" -> {
+                            val dur = event.durationMs?.let { "${(it / 1000L).coerceAtLeast(0L)}s" }
+                            val logLine = listOfNotNull("done", dur, event.outcome).joinToString(" · ")
+                            existing.copy(
+                                phase = "done",
+                                statusText = "done",
+                                finishedAtMs = now,
+                                recentLogs = appendLog(existing.recentLogs, logLine)
+                            )
+                        }
+                        "subagent:error" -> {
+                            val errLabel = when (event.outcome) {
+                                "cancelled" -> "cancelled"
+                                "timed_out" -> "timed out"
+                                else -> "failed"
+                            }
+                            existing.copy(
+                                phase = "error",
+                                statusText = errLabel,
+                                finishedAtMs = now,
+                                recentLogs = appendLog(existing.recentLogs, event.error ?: errLabel)
+                            )
+                        }
+                        else -> existing.copy(
+                            recentLogs = appendLog(existing.recentLogs, event.detail ?: event.snippet)
+                        )
+                    }
+                    if (pos >= 0) current[pos] = updated
+                }
+            }
+
+            val nextMap = if (current.isEmpty()) {
+                st.subagentsBySession - sid
+            } else {
+                st.subagentsBySession + (sid to current)
+            }
+            st.copy(subagentsBySession = nextMap)
+        }
     }
 
     private fun closeOpenToolRuns(messages: List<ChatMessage>): List<ChatMessage> {
@@ -1169,17 +1840,26 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
     private fun finalizeStreamingMessage(
         finalText: String,
         spokenText: String?,
-        audioStreamUrl: String?
+        audioStreamUrl: String?,
+        userMessageId: Long? = null,
+        assistantMessageId: Long? = null
     ) {
         _state.update { st ->
             val list = closeOpenToolRuns(st.messages).toMutableList()
+            if (userMessageId != null) {
+                val uIdx = list.indexOfLast { it.role == "user" && it.dbMessageId == null }
+                if (uIdx >= 0) {
+                    list[uIdx] = list[uIdx].copy(dbMessageId = userMessageId)
+                }
+            }
             val last = list.lastOrNull()
             if (last != null && last.role == "assistant" && last.isStreaming) {
                 list[list.lastIndex] = last.copy(
                     text = finalText.ifBlank { last.text },
                     isStreaming = false,
                     spokenText = spokenText,
-                    audioStreamUrl = audioStreamUrl
+                    audioStreamUrl = audioStreamUrl,
+                    dbMessageId = assistantMessageId ?: last.dbMessageId
                 )
             } else if (finalText.isNotBlank()) {
                 list.add(
@@ -1189,9 +1869,19 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
                         text = finalText,
                         isStreaming = false,
                         spokenText = spokenText,
-                        audioStreamUrl = audioStreamUrl
+                        audioStreamUrl = audioStreamUrl,
+                        dbMessageId = assistantMessageId
                     )
                 )
+            } else if (assistantMessageId != null) {
+                val aIdx = list.indexOfLast { it.role == "assistant" && it.dbMessageId == null }
+                if (aIdx >= 0) {
+                    list[aIdx] = list[aIdx].copy(
+                        dbMessageId = assistantMessageId,
+                        spokenText = spokenText ?: list[aIdx].spokenText,
+                        audioStreamUrl = audioStreamUrl ?: list[aIdx].audioStreamUrl
+                    )
+                }
             }
             st.copy(messages = list)
         }
@@ -1199,6 +1889,10 @@ class PersonaViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        val activeSid = _state.value.activeSessionId
+        if (WebChatIds.isCliSession(activeSid)) {
+            client.unobserveCliSession(activeSid)
+        }
         voice.release()
         client.disconnectWebSocket()
     }

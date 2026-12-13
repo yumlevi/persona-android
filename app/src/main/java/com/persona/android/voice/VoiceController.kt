@@ -6,6 +6,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.util.Log
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -14,6 +17,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import okhttp3.OkHttpClient
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+private const val VOICE_TAG = "PersonaVoice"
 
 /**
  * Handles native Android microphone capture (M4A/AAC, accepted by ElevenLabs Scribe STT as audio/mp4)
@@ -26,6 +33,8 @@ class VoiceController(
     private val appContext: Context = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val recorderLock = Any()
+    private val released = AtomicBoolean(false)
+    private val playbackGen = AtomicLong(0L)
 
     @Volatile
     private var recorder: MediaRecorder? = null
@@ -34,10 +43,18 @@ class VoiceController(
     private var player: ExoPlayer? = null
     private var playbackTempFile: File? = null
 
+    init {
+        // Sweep any orphaned temp files left behind by a prior process crash
+        cleanupStaleCacheFiles()
+    }
+
     val isRecording: Boolean
         get() = synchronized(recorderLock) { recorder != null }
 
     fun startRecording(): Result<Unit> = runCatching {
+        if (released.get()) error("VoiceController already released")
+        // Always interrupt any active TTS playback before opening the mic so speech never bleeds into STT
+        stopPlayback()
         synchronized(recorderLock) {
             stopRecordingInternal(deleteFile = true)
             val outFile = File(appContext.cacheDir, "persona_voice_${System.currentTimeMillis()}.m4a")
@@ -123,24 +140,32 @@ class VoiceController(
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun playStreamUrl(absoluteUrl: String) {
+        if (released.get() || absoluteUrl.isBlank()) return
+        val gen = playbackGen.incrementAndGet()
         runOnMain {
+            if (released.get() || playbackGen.get() != gen) return@runOnMain
             stopPlaybackInternal()
             runCatching {
                 val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
                 val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
                 val exo = ExoPlayer.Builder(appContext)
                     .setMediaSourceFactory(mediaSourceFactory)
+                    .setAudioAttributes(speechAudioAttributes(), /* handleAudioFocus = */ true)
+                    .setHandleAudioBecomingNoisy(true)
                     .build()
                 attachAutoReleaseListener(exo, null)
                 exo.setMediaItem(MediaItem.fromUri(absoluteUrl))
                 exo.prepare()
                 exo.playWhenReady = true
                 player = exo
+            }.onFailure { err ->
+                Log.w(VOICE_TAG, "playStreamUrl failed: ${err.message}")
             }
         }
     }
 
     fun playBase64Audio(base64Data: String, mimeType: String = "audio/mpeg") {
+        if (released.get() || base64Data.isBlank()) return
         val bytes = runCatching { Base64.decode(base64Data, Base64.DEFAULT) }.getOrNull() ?: return
         if (bytes.isEmpty()) return
         val ext = when {
@@ -155,17 +180,27 @@ class VoiceController(
             }
         }.getOrNull() ?: return
 
+        val gen = playbackGen.incrementAndGet()
         runOnMain {
+            // If release() or another play/stop arrived while this post was queued, clean up tmp immediately
+            if (released.get() || playbackGen.get() != gen) {
+                runCatching { tmp.delete() }
+                return@runOnMain
+            }
             stopPlaybackInternal()
             runCatching {
-                val exo = ExoPlayer.Builder(appContext).build()
+                val exo = ExoPlayer.Builder(appContext)
+                    .setAudioAttributes(speechAudioAttributes(), /* handleAudioFocus = */ true)
+                    .setHandleAudioBecomingNoisy(true)
+                    .build()
                 playbackTempFile = tmp
                 attachAutoReleaseListener(exo, tmp)
                 exo.setMediaItem(MediaItem.fromUri(tmp.toURI().toString()))
                 exo.prepare()
                 exo.playWhenReady = true
                 player = exo
-            }.onFailure {
+            }.onFailure { err ->
+                Log.w(VOICE_TAG, "playBase64Audio failed: ${err.message}")
                 runCatching { tmp.delete() }
                 if (playbackTempFile == tmp) playbackTempFile = null
             }
@@ -173,13 +208,22 @@ class VoiceController(
     }
 
     fun stopPlayback() {
+        playbackGen.incrementAndGet()
         runOnMain { stopPlaybackInternal() }
     }
 
     fun release() {
+        released.set(true)
+        playbackGen.incrementAndGet()
         cancelRecording()
-        stopPlayback()
+        runOnMain { stopPlaybackInternal() }
     }
+
+    private fun speechAudioAttributes(): AudioAttributes =
+        AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
+            .build()
 
     private fun attachAutoReleaseListener(exo: ExoPlayer, tempFile: File?) {
         exo.addListener(object : Player.Listener {
@@ -195,6 +239,7 @@ class VoiceController(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                Log.w(VOICE_TAG, "ExoPlayer error (${error.errorCodeName}): ${error.message}")
                 if (player === exo) {
                     stopPlaybackInternal()
                 } else {
@@ -216,6 +261,19 @@ class VoiceController(
         }
         if (tmp != null) {
             runCatching { tmp.delete() }
+        }
+    }
+
+    private fun cleanupStaleCacheFiles() {
+        runCatching {
+            val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L // >1h old
+            appContext.cacheDir.listFiles()?.forEach { f ->
+                if ((f.name.startsWith("persona_voice_") || f.name.startsWith("persona_tts_")) &&
+                    f.lastModified() < cutoff
+                ) {
+                    runCatching { f.delete() }
+                }
+            }
         }
     }
 

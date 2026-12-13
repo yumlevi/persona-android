@@ -20,9 +20,10 @@ Native **Kotlin + Jetpack Compose** Android client for Persona, built with the L
   - Animated **Chromatic Meniscus Orb** reacting to all 5 live states (`Idle`, `Thinking`, `Tool`, `Streaming`, `Learning`).
   - **OLED True Black** (`#000000`) toggle + standard Lumina Dark (`#15151b`).
 - **Chat**:
-  - Real-time token streaming (`chat:delta`), collapsible reasoning (`chat:thinking`), active tool badges (`chat:tool`), stop button (`chat:stop`), file/photo attachments, and multi-thread drawer (`webchat:list` / new / delete / main conversation).
-  - Interactive `ask_user` prompt cards.
-  - Native **inline `widget` renderer** for `stats`, `bar`, `donut`, `line`, `table`, interactive Home Assistant `entities` switches, and `confirm` cards.
+  - Real-time token streaming (`chat:delta`), collapsible reasoning (`chat:thinking`), active tool badges (`chat:tool`), stop button (`chat:stop`), file/photo attachments, effort level & work/personal profile switcher, full-text chat search, and multi-thread drawer with bookmarks and remote CLI/Desktop session observation (`cli:sessions`) + live tool approval cards.
+  - Live **Subagent Dock** showing parallel background tasks, phases, elapsed timers, and logs, plus **Pending Wakeups** banner.
+  - Interactive `ask_user` prompt cards and message deletion with memory cleanup confirmation.
+  - Native **inline `widget` renderer** for `stats` (with sparklines), `bar`, `donut`, `line`, `timeline`, `table`, interactive Home Assistant `entities` switches, and `confirm` cards, plus Markdown tables and inline images.
   - Android **Share Sheet** target (`ACTION_SEND` for text/links and images).
 - **Voice**:
   - Dedicated **Voice tab** (tap the Chromatic Meniscus Orb to speak and receive streamed ElevenLabs TTS via ExoPlayer + authenticated `OkHttpDataSource`).
